@@ -104,6 +104,8 @@ export interface WallSegmentDef {
   faces: SpawnEdge[];
   /** Piece ids sharing a vertex — elephant splash */
   adjacent: WallDir[];
+  /** survey3: Gate sits on a courtyard tile (a gatehouse), not on a wall edge */
+  tileGate?: boolean;
 }
 
 function buildSegments(layout: FortLayout): WallSegmentDef[] {

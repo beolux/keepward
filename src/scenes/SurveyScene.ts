@@ -20,7 +20,7 @@ import {
   type SurveyTool,
   type SurveyedFort,
 } from '../data/survey';
-import { SURVEY_V2 } from '../data/version';
+import { SURVEY_V2, SURVEY_V3 } from '../data/version';
 
 /** survey2: the one thin teaching line (Chief brief). */
 const TEACH_V2 = 'Place your Keep, a Gate, and 6+ walls, then tap Ready';
@@ -48,6 +48,12 @@ export class SurveyScene extends Phaser.Scene {
   private keepGfx?: Phaser.GameObjects.Graphics;
   private statusText!: Phaser.GameObjects.Text;
   private tipText!: Phaser.GameObjects.Text;
+  /** survey3 (#3): ~2s Ready-locked toast on the tip line (non-interactive) */
+  private toast?: Phaser.GameObjects.Container;
+  private toastBg?: Phaser.GameObjects.Graphics;
+  private toastText?: Phaser.GameObjects.Text;
+  private toastTween?: Phaser.Tweens.Tween;
+  private toastTimer?: Phaser.Time.TimerEvent;
   private bar: {
     id: BarId;
     bg: Phaser.GameObjects.Rectangle;
@@ -82,6 +88,11 @@ export class SurveyScene extends Phaser.Scene {
     this.bar = [];
     this.keepImg = undefined;
     this.keepGfx = undefined;
+    this.toast = undefined;
+    this.toastBg = undefined;
+    this.toastText = undefined;
+    this.toastTween = undefined;
+    this.toastTimer = undefined;
 
     this.ground = this.add.graphics().setDepth(0);
     this.drawField();
@@ -119,6 +130,7 @@ export class SurveyScene extends Phaser.Scene {
       })
       .setOrigin(0.5)
       .setDepth(101);
+    if (SURVEY_V3) this.buildToast();
 
     this.input.on('pointerdown', this.onDown, this);
     this.input.on('pointermove', this.onMove, this);
@@ -244,7 +256,9 @@ export class SurveyScene extends Phaser.Scene {
           ? 'Keep goes in the middle zone'
           : id === 'wall'
             ? 'Drag to draw walls · tap a wall to remove'
-            : 'Tap an edge 2+ tiles from the Keep',
+            : SURVEY_V3
+              ? 'Tap a tile 2+ tiles from the Keep'
+              : 'Tap an edge 2+ tiles from the Keep',
       );
       return;
     }
@@ -268,7 +282,8 @@ export class SurveyScene extends Phaser.Scene {
     const err = this.draft.confirmError();
     if (err) {
       audio.play('deny');
-      if (SURVEY_V2) this.flash(err);
+      if (SURVEY_V3) this.showToast(err);
+      else if (SURVEY_V2) this.flash(err);
       else this.tipText.setText(err);
       return;
     }
@@ -322,6 +337,23 @@ export class SurveyScene extends Phaser.Scene {
       }
     }
     if (this.tool === 'keep') return false;
+    if (SURVEY_V3) {
+      // survey3: Gate lives on a tile. Gate tool: whole tile; Wall tool: tile middle only
+      const gate = this.draft.gatePiece();
+      if (gate && gate.tile) {
+        const t = snapKeepTile(grid, x, y);
+        const gc = tileCenter(grid, gate.a, gate.b);
+        const onGate =
+          this.tool === 'gate'
+            ? !!t && t.c === gate.a && t.r === gate.b
+            : Math.hypot(x - gc.x, y - gc.y) < grid.tile * 0.3;
+        if (onGate) {
+          this.pendingRemove = gate.id;
+          return true;
+        }
+      }
+      if (this.tool === 'gate') return false;
+    }
     const edge = snapWallEdge(grid, x, y, null);
     if (!edge) return false;
     const p = this.draft.pieceAt(edge.axis, edge.c, edge.r);
@@ -331,6 +363,56 @@ export class SurveyScene extends Phaser.Scene {
     this.pendingRemove = p.id;
     this.lastEdge = edge;
     return true;
+  }
+
+  /** survey3 (#3): readable toast that sits on the tip line, above the build bar. */
+  private buildToast(): void {
+    const y = GAME_H - 128;
+    this.toastBg = this.add.graphics();
+    this.toastText = this.add
+      .text(0, 0, '', {
+        fontFamily: 'system-ui',
+        fontSize: '14px',
+        fontStyle: 'bold',
+        color: '#F6E7C1',
+        align: 'center',
+      })
+      .setOrigin(0.5);
+    // Never interactive: taps fall straight through to the grid / bar
+    this.toast = this.add.container(GAME_W / 2, y, [this.toastBg, this.toastText]).setDepth(104).setAlpha(0);
+    this.toast.setVisible(false);
+  }
+
+  private showToast(msg: string): void {
+    if (!this.toast || !this.toastBg || !this.toastText) {
+      this.flash(msg);
+      return;
+    }
+    this.toastTween?.stop();
+    this.toastTimer?.remove(false);
+    this.toastText.setText(msg);
+    const w = Math.min(GAME_W - 24, Math.ceil(this.toastText.width) + 28);
+    const h = 26;
+    const g = this.toastBg;
+    g.clear();
+    g.fillStyle(0x1a2a22, 0.94);
+    g.fillRoundedRect(-w / 2, -h / 2, w, h, 8);
+    g.lineStyle(2, Palette.gold, 0.9);
+    g.strokeRoundedRect(-w / 2, -h / 2, w, h, 8);
+    this.toast.setVisible(true).setAlpha(1).setScale(1.06);
+    this.tipText.setAlpha(0);
+    this.toastTween = this.tweens.add({ targets: this.toast, scale: 1, duration: 140, ease: 'Back.Out' });
+    this.toastTimer = this.time.delayedCall(1650, () => {
+      this.toastTween = this.tweens.add({
+        targets: this.toast,
+        alpha: 0,
+        duration: 350,
+        onComplete: () => {
+          this.toast?.setVisible(false);
+          this.tipText.setAlpha(1);
+        },
+      });
+    });
   }
 
   private flash(msg: string): void {
@@ -391,7 +473,25 @@ export class SurveyScene extends Phaser.Scene {
         this.redrawFort();
       } else if (SURVEY_V2 && first) {
         audio.play('deny');
-        this.flash('Keep 2+ tiles from the Gate');
+        if (SURVEY_V3) this.showToast('Keep 2+ tiles from the Gate');
+        else this.flash('Keep 2+ tiles from the Gate');
+      }
+      return;
+    }
+    if (SURVEY_V3 && this.tool === 'gate') {
+      // survey3 (#2): Gate on any courtyard tile, 2+ clear tiles from the Keep
+      const t = snapKeepTile(this.draft.grid, x, y);
+      if (!t) return;
+      if (!first) return; // tap to place — no drag-smear
+      if (this.draft.placeGateTile(t.c, t.r)) {
+        audio.play('place');
+        this.tool = 'wall';
+        this.redrawFort();
+      } else {
+        audio.play('deny');
+        this.showToast(
+          this.draft.gateCount >= 1 ? 'One Gate · tap it to remove' : 'Gate too close to Keep · 2+ tiles away',
+        );
       }
       return;
     }
@@ -468,12 +568,7 @@ export class SurveyScene extends Phaser.Scene {
         const z = clampToZone(this.draft.grid, snap.c, snap.r);
         const p = tileCenter(this.draft.grid, z.c, z.r);
         snap = { c: z.c, r: z.r, x: p.x, y: p.y };
-        const gate = this.draft.gatePiece();
-        if (gate) {
-          const gx = gate.axis === 'H' ? gate.b : gate.a;
-          const gy = gate.axis === 'H' ? gate.a : gate.b;
-          valid = this.draft.gateGapOk(gate.axis, gx, gy, z);
-        }
+        valid = this.draft.gatePieceOk(z);
       }
       const px = snap?.x ?? x;
       const py = snap?.y ?? y;
@@ -483,6 +578,21 @@ export class SurveyScene extends Phaser.Scene {
       g.strokeRect(px - 20, py - 20, 40, 40);
       g.fillStyle(Palette.slate, valid ? 0.55 : 0.25);
       g.fillRoundedRect(px - 16, py - 22, 32, 36, 3);
+      return;
+    }
+    if (SURVEY_V3 && this.tool === 'gate') {
+      // survey3: tile ghost for the gatehouse
+      const snap = snapKeepTile(this.draft.grid, x, y);
+      if (!snap) return;
+      const grid = this.draft.grid;
+      const valid = this.draft.canPlaceGate && this.draft.gateTileOk(snap.c, snap.r);
+      const color = valid ? Palette.rangeOk : Palette.rangeBad;
+      const tx = grid.originX + snap.c * grid.tile;
+      const ty = grid.originY + snap.r * grid.tile;
+      g.fillStyle(color, 0.3);
+      g.fillRect(tx + 2, ty + 2, grid.tile - 4, grid.tile - 4);
+      g.lineStyle(2, color, 0.95);
+      g.strokeRect(tx + 2, ty + 2, grid.tile - 4, grid.tile - 4);
       return;
     }
     const edge = snapWallEdge(this.draft.grid, x, y, this.painting ? this.lastEdge : null);
@@ -586,7 +696,20 @@ export class SurveyScene extends Phaser.Scene {
     const th = SURVEY.wallThickness;
     for (const p of this.draft.pieces) {
       const r = this.draft.pieceWorldRect(p);
-      if (p.kind === 'gate') {
+      if (p.kind === 'gate' && p.tile) {
+        // survey3: gatehouse square with a barred door + outward chevrons
+        g.fillStyle(0x000000, 0.22);
+        g.fillRect(r.x + 2, r.y + r.h - 1, r.w, 4);
+        g.fillStyle(Palette.wood, 1);
+        g.fillRect(r.x, r.y, r.w, r.h);
+        g.fillStyle(Palette.ochreDark, 0.55);
+        for (let x = r.x; x < r.x + r.w; x += 5) g.fillRect(x, r.y, 3, r.h);
+        g.fillStyle(Palette.dirtDark, 0.95);
+        g.fillRect(r.x + r.w * 0.3, r.y + r.h * 0.3, r.w * 0.4, r.h * 0.7);
+        g.lineStyle(2, Palette.gold, 0.85);
+        g.strokeRect(r.x, r.y, r.w, r.h);
+        this.drawGateChevrons(g, r);
+      } else if (p.kind === 'gate') {
         g.fillStyle(Palette.wood, 1);
         g.fillRect(r.x, r.y, r.w, r.h);
         g.fillStyle(Palette.dirtDark, 0.9);
@@ -800,9 +923,9 @@ export class SurveyScene extends Phaser.Scene {
 /** Compact Ready-button copy when locked (survey2) */
 function shortReadyReason(err: string): string {
   if (err.includes('Keep') && err.startsWith('Place')) return 'Need Keep';
-  if (err.includes('Gate 2+')) return 'Gate close';
+  if (err.includes('Gate 2+') || err.includes('too close')) return 'Gate close';
   if (err.includes('Gate')) return 'Need Gate';
-  if (err.startsWith('Walls')) return err;
+  if (err.startsWith('Walls')) return err.split(' —')[0];
   if (err.includes('Max')) return 'Too many';
   return 'Not ready';
 }

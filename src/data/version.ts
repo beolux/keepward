@@ -14,4 +14,11 @@ function readTag(): string {
 export const BUILD_TAG = readTag();
 
 /** survey2: Chief's Survey v1 brief (Oct 19). */
-export const SURVEY_V2 = BUILD_TAG === 'survey2';
+export const SURVEY_V2 = BUILD_TAG === 'survey2' || BUILD_TAG === 'survey3';
+
+/**
+ * survey3: issues #2 + #3 on top of survey2 — Gate on any courtyard tile
+ * (not a wall edge) and a readable Ready-locked toast. Includes all survey2
+ * behaviour; ?v=survey2 itself is unchanged (SURVEY_V3 is false there).
+ */
+export const SURVEY_V3 = BUILD_TAG === 'survey3';
