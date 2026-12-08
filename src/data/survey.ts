@@ -1,7 +1,7 @@
 import { GAME_W, GAME_H, HUD_TOP, HUD_BOTTOM } from './map';
 import { TILE_PX } from './tuning';
 import type { FortLayout, Rect, WallDir, WallSegmentDef } from './fort';
-import { SURVEY_V2 } from './version';
+import { SURVEY_V2, SURVEY_V3 } from './version';
 
 export type SurveyTool = 'keep' | 'wall' | 'gate';
 export type WallAxis = 'H' | 'V';
@@ -60,6 +60,18 @@ export function pieceEdge(p: SurveyPiece): { axis: WallAxis; c: number; r: numbe
   return p.axis === 'H' ? { axis: 'H', c: p.b, r: p.a } : { axis: 'V', c: p.a, r: p.b };
 }
 
+/** survey3: clear tiles between the Keep tile and another tile (Chebyshev). */
+export function keepTileGap(keep: { c: number; r: number }, c: number, r: number): number {
+  return Math.max(0, Math.max(Math.abs(c - keep.c), Math.abs(r - keep.r)) - 1);
+}
+
+/** survey3: is a tile on the grid, off the Keep, and 2+ clear tiles from it? */
+export function gateTileOk(grid: SurveyGrid, keep: { c: number; r: number } | null, c: number, r: number): boolean {
+  if (c < 0 || r < 0 || c >= grid.cols || r >= grid.rows) return false;
+  if (!keep) return true;
+  return keepTileGap(keep, c, r) >= SURVEY.gateKeepGapTiles;
+}
+
 /** Clear tiles between the Keep tile and an edge tile (Chebyshev, rect-to-rect). */
 export function keepEdgeGap(keep: { c: number; r: number }, axis: WallAxis, c: number, r: number): number {
   const ex0 = c;
@@ -89,6 +101,8 @@ export interface SurveyPiece {
   b: number;
   /** Edge tiles in the run. Corners: 1 */
   len: number;
+  /** survey3: Gate on a courtyard tile — a = tile col, b = tile row (not an edge) */
+  tile?: boolean;
 }
 
 export interface SurveyedFort {
@@ -265,13 +279,14 @@ function clonePieces(pieces: SurveyPiece[]): SurveyPiece[] {
 }
 
 function occupiesEdge(p: SurveyPiece, axis: WallAxis, c: number, r: number): boolean {
-  if (p.kind === 'corner') return false;
+  if (p.kind === 'corner' || p.tile) return false;
   if (p.axis !== axis) return false;
   if (axis === 'H') return p.a === r && c >= p.b && c < p.b + p.len;
   return p.a === c && r >= p.b && r < p.b + p.len;
 }
 
 function vertexOf(p: SurveyPiece): { c: number; r: number }[] {
+  if (p.tile) return [];
   if (p.kind === 'corner') return [{ c: p.a, r: p.b }];
   if (p.axis === 'H') return [
     { c: p.b, r: p.a },
@@ -287,7 +302,7 @@ function incidentHV(pieces: SurveyPiece[], vc: number, vr: number): { h: boolean
   let h = false;
   let v = false;
   for (const p of pieces) {
-    if (p.kind === 'corner') continue;
+    if (p.kind === 'corner' || p.tile) continue;
     if (p.axis === 'H' && p.a === vr && vc >= p.b && vc <= p.b + p.len) h = true;
     if (p.axis === 'V' && p.a === vc && vr >= p.b && vr <= p.b + p.len) v = true;
   }
@@ -344,7 +359,45 @@ export class SurveyDraft {
     return keepEdgeGap(keep, axis, c, r) >= SURVEY.gateKeepGapTiles;
   }
 
+  /** Placed Gate (edge or survey3 tile) still clear of this Keep tile? */
+  gatePieceOk(keep = this.keep): boolean {
+    const g = this.gatePiece();
+    if (!g || !keep) return true;
+    if (g.tile) return keepTileGap(keep, g.a, g.b) >= SURVEY.gateKeepGapTiles;
+    const e = pieceEdge(g);
+    return this.gateGapOk(e.axis, e.c, e.r, keep);
+  }
+
+  /** survey3: could a Gate go on this courtyard tile? */
+  gateTileOk(c: number, r: number): boolean {
+    return gateTileOk(this.grid, this.keep, c, r);
+  }
+
+  /** survey3: the Gate sitting on this tile, if any. */
+  gateAtTile(c: number, r: number): SurveyPiece | undefined {
+    return this.pieces.find((p) => p.kind === 'gate' && p.tile && p.a === c && p.b === r);
+  }
+
+  /** survey3: place the one Gate on a courtyard tile (2+ clear tiles from the Keep). */
+  placeGateTile(c: number, r: number): boolean {
+    if (this.gateCount >= 1) return false;
+    if (!this.gateTileOk(c, r)) return false;
+    this.push();
+    this.pieces.push({ id: nextId(this.pieces), kind: 'gate', axis: 'H', a: c, b: r, len: 1, tile: true });
+    return true;
+  }
+
   confirmError(): string | null {
+    if (SURVEY_V3) {
+      // survey3 (#3): plain-English reasons for the Ready-locked toast
+      if (!this.keep) return 'Place your Keep';
+      if (this.gateCount !== 1) return 'Add a Gate';
+      const n = this.wallCount;
+      if (n < SURVEY.minWalls) return `Walls ${n}/${SURVEY.minWalls} — add ${SURVEY.minWalls - n} more`;
+      if (n > SURVEY.maxWalls) return `Max ${SURVEY.maxWalls} walls`;
+      if (!this.gatePieceOk()) return 'Gate too close to Keep';
+      return null;
+    }
     if (SURVEY_V2) {
       if (!this.keep) return 'Place your Keep';
       if (this.gateCount !== 1) return 'Place a Gate';
@@ -382,11 +435,7 @@ export class SurveyDraft {
     let t = clampTile(this.grid, c, r);
     if (SURVEY_V2) {
       t = clampToZone(this.grid, t.c, t.r);
-      const g = this.gatePiece();
-      if (g) {
-        const e = pieceEdge(g);
-        if (!this.gateGapOk(e.axis, e.c, e.r, t)) return false;
-      }
+      if (!this.gatePieceOk(t)) return false;
     }
     if (this.keep && this.keep.c === t.c && this.keep.r === t.r) return true;
     this.push();
@@ -566,10 +615,10 @@ export class SurveyDraft {
     const cap = SURVEY_V2 ? SURVEY.segMaxTiles : Infinity;
     if (axis === 'H') {
       const left = this.pieces.find(
-        (p) => p.kind !== 'corner' && p.axis === 'H' && p.a === r && p.b + p.len === c,
+        (p) => p.kind !== 'corner' && !p.tile && p.axis === 'H' && p.a === r && p.b + p.len === c,
       );
       const right = this.pieces.find(
-        (p) => p.kind !== 'corner' && p.axis === 'H' && p.a === r && p.b === c + 1,
+        (p) => p.kind !== 'corner' && !p.tile && p.axis === 'H' && p.a === r && p.b === c + 1,
       );
       if (kind === 'gate') {
         // Gate is a 1-tile piece — do not merge into a long run
@@ -597,10 +646,10 @@ export class SurveyDraft {
       return;
     }
     const up = this.pieces.find(
-      (p) => p.kind !== 'corner' && p.axis === 'V' && p.a === c && p.b + p.len === r,
+      (p) => p.kind !== 'corner' && !p.tile && p.axis === 'V' && p.a === c && p.b + p.len === r,
     );
     const down = this.pieces.find(
-      (p) => p.kind !== 'corner' && p.axis === 'V' && p.a === c && p.b === r + 1,
+      (p) => p.kind !== 'corner' && !p.tile && p.axis === 'V' && p.a === c && p.b === r + 1,
     );
     if (kind === 'gate') {
       this.pieces.push({ id: nextId(this.pieces), kind, axis: 'V', a: c, b: r, len: 1 });
@@ -626,6 +675,13 @@ export class SurveyDraft {
   pieceWorldRect(p: SurveyPiece): Rect {
     const g = this.grid;
     const th = SURVEY.wallThickness;
+    if (p.tile) {
+      // survey3: gatehouse square inset inside its tile (never touches wall edges)
+      const size = Math.round(g.tile * 0.7);
+      const cx = g.originX + (p.a + 0.5) * g.tile;
+      const cy = g.originY + (p.b + 0.5) * g.tile;
+      return { x: cx - size / 2, y: cy - size / 2, w: size, h: size };
+    }
     if (p.kind === 'corner') {
       return {
         x: g.originX + p.a * g.tile - th / 2,
@@ -713,6 +769,23 @@ function compileSurvey(draft: SurveyDraft): SurveyedFort {
       if (!faces.includes(other)) faces.push(other);
     }
     const adjacent: WallDir[] = draft.pieces.filter((q) => q.id !== p.id && shareVertex(p, q)).map((q) => q.id);
+    if (p.tile) {
+      // survey3: gatehouse on a courtyard tile — attackers stand on its far side
+      // (away from the Keep); once it falls it is an open entrance to the Keep.
+      const out = rect.w / 2 + 14;
+      segs.push({
+        dir: p.id,
+        kind: p.kind,
+        rect,
+        attackPoint: { x: mx + ux * out, y: my + uy * out },
+        breachPoint: { x: mx - ux * (rect.w / 2), y: my - uy * (rect.h / 2) },
+        hemisphere,
+        faces,
+        adjacent,
+        tileGate: true,
+      });
+      continue;
+    }
     segs.push({
       dir: p.id,
       kind: p.kind,
@@ -731,6 +804,8 @@ function compileSurvey(draft: SurveyDraft): SurveyedFort {
   let maxX = -Infinity;
   let maxY = -Infinity;
   for (const s of segs) {
+    // survey3: a tile Gate does not stretch the wall courtyard box
+    if (s.tileGate) continue;
     minX = Math.min(minX, s.rect.x);
     minY = Math.min(minY, s.rect.y);
     maxX = Math.max(maxX, s.rect.x + s.rect.w);
@@ -791,7 +866,7 @@ function coverageAlong(
   const band = 22;
   let covered = 0;
   for (const s of segs) {
-    if (s.kind === 'gap') continue;
+    if (s.kind === 'gap' || s.tileGate) continue;
     if (!s.faces.includes(edge) && s.hemisphere !== edge) continue;
     if (edge === 'N' || edge === 'S') {
       const y = edge === 'N' ? courtyard.y : courtyard.y + courtyard.h;
